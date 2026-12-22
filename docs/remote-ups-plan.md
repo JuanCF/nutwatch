@@ -192,7 +192,12 @@ Rules:
   - `127.0.0.1` and `::1` cover themselves.
   - `0.0.0.0` covers `127.0.0.1`, `::` covers `::1`, and `LISTEN *` covers
     both.
-  - A named address (`LISTEN localhost`) covers the addresses it resolves to.
+  - A named address (`LISTEN localhost`) contributes **its port only, never
+    an address**. `upsd` binds just one of the addresses a name resolves to
+    (the first that binds) and warns when there are several (NUT release
+    notes, #2012), so the configuration alone can't tell which one it is.
+    Its port is a local port for the `localhost` rule below, but it adds no
+    local endpoint.
   - The port defaults to 3493. The Docker entrypoint writes
     `LISTEN 0.0.0.0 <NUT_LISTEN_PORT>`.
   - With no `LISTEN` line, `upsd` binds `127.0.0.1` (and `::1` if built with
@@ -205,11 +210,12 @@ Rules:
 - An explicit loopback address (`127.0.0.1`, `[::1]`) is the local server only
   when that address and port are a local endpoint; then the id is the bare
   name.
-- The name `localhost` on a **local port** (the port of any local endpoint) is
-  the local server; the id is the bare name. This keeps every existing
-  install local: the `MONITOR` templates in `scripts/docker/entrypoint.sh:76`,
-  `vm/nut-vm.sh:577` and `scripts/setup.sh:455` write
-  `<ups>@localhost:<port>`, and `add_ups()` writes `<ups>@localhost`.
+- The name `localhost` on a **local port** (the port of any local endpoint,
+  or of a named `LISTEN` line) is the local server; the id is the bare name.
+  This keeps every existing install local: the `MONITOR` templates in
+  `scripts/docker/entrypoint.sh:76`, `vm/nut-vm.sh:577` and
+  `scripts/setup.sh:455` write `<ups>@localhost:<port>`, and `add_ups()`
+  writes `<ups>@localhost`.
 - An **omitted host** (`MONITOR ups 1 ...`, or `$UPSNAME=ups`) means
   `localhost` on port 3493, as in NUT (`upsmon.conf(5)`,
   `upscli_splitname(3)`), and follows the `localhost` rule.
@@ -246,6 +252,12 @@ Rules:
     read the local UPS through the local read target, which never goes
     through `localhost`. The record is removed when the user replaces the line
     with an explicit address in Notifications.
+  - A port that only a named `LISTEN` line provides has no confirmed local
+    address to rewrite to, so its lines are left unchanged and flagged too,
+    with a suggestion to switch that `LISTEN` to a numeric address
+    (`127.0.0.1` or `0.0.0.0`). These lines keep their local id and their
+    hooks, because nothing else answers there for the migration check to
+    find.
   - Before rewriting, NutWatch backs up `upsmon.conf`; afterwards it restarts
     upsmon. The three install templates write the explicit target for new
     installs.
@@ -255,8 +267,11 @@ Rules:
 - **Local read target:** NutWatch reads local UPSes at
   `<name>@<address>:<port>`, using the first local endpoint (`127.0.0.1`
   before `::1`), and writes the same target in the local `MONITOR` lines it
-  creates. Today it uses `<name>@localhost` (port 3493) for reads and
-  `MONITOR` lines alike.
+  creates. When the local port comes only from a named `LISTEN` line, there
+  is no confirmed address, so reads and new `MONITOR` lines use
+  `<name>@localhost:<port>`, the same host upsmon's lines use. Today
+  NutWatch uses `<name>@localhost` (port 3493) for reads and `MONITOR` lines
+  alike.
 - This is the same form upsmon passes in `$UPSNAME` to `NOTIFYCMD` (as written
   in the `MONITOR` line; observed in the test: `remoteups@localhost`,
   `localups@localhost:3493`), so hooks can derive the id from `$UPSNAME`
@@ -550,6 +565,11 @@ document:
     host with no powered UPS; saves with a power-value sum below
     `MINSUPPLIES` are rejected.
   - The local read target follows the `LISTEN` port (e.g. 3494).
+  - Named `LISTEN localhost 3493` with `localhost` resolving to `::1` and
+    `127.0.0.1`: no local endpoint address is derived; `ups@localhost:3493`
+    → `ups`; `ups@127.0.0.1:3493` stays remote; reads use
+    `ups@localhost:3493`; the migration leaves the line unchanged and flags
+    it.
   - The registry service: CRUD, and that deletion cleans up hooks, WOL and the
     `MONITOR` line.
   - `put_upsmon_config()` accepting remote monitors.
