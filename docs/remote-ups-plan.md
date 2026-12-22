@@ -179,8 +179,15 @@ Rules:
 
 - `host` is a hostname, IPv4 address, or `[IPv6]` address, lower-cased. Port
   3493 is always omitted, so one UPS has exactly one id.
-- `localhost`, `127.0.0.1` and `::1` mean the local server: the id is the bare
-  name.
+- A loopback host (`localhost`, `127.0.0.1`, `::1`) means the local server
+  **only on the local `upsd`'s port**, and then the id is the bare name. That
+  port comes from the `LISTEN` line in `upsd.conf` (the Docker entrypoint
+  writes it from `NUT_LISTEN_PORT`) and defaults to 3493.
+- A loopback host on any other port is a different server (a second `upsd`,
+  or an SSH tunnel to a remote one), so it is treated as remote and keeps its
+  host and port: `ups@localhost:3494`. Every loopback spelling becomes
+  `localhost`, so `ups@127.0.0.1:3494` and `ups@localhost:3494` get the same
+  id.
 - This is the same form upsmon passes in `$UPSNAME` to `NOTIFYCMD` (as written
   in the `MONITOR` line; observed in the test: `remoteups@localhost`,
   `localups@localhost:3493`), so hooks can derive the id from `$UPSNAME`
@@ -265,7 +272,8 @@ Alternatives considered:
   host or name changes the id; treat it as delete + add, and decide what
   happens to its history (see open questions).
 - `DELETE /api/ups/<id>` for remote: remove the registry entry, its `MONITOR`
-  line (matched by name **and** host), hooks and WOL mappings. No driver stop.
+  line (matched by UPS id, so name, host **and** port), hooks and WOL
+  mappings. No driver stop.
 - `POST /api/remote/discover` with `{host, port}` runs `LIST UPS` (`upsc -l`)
   and returns the UPS names and descriptions, so the UI can offer "pick UPSes
   from this server".
@@ -296,9 +304,12 @@ Alternatives considered:
   only if that UPS really feeds this host, which is rare. The UI explains it.
 - Role `secondary` (`slave` in pre-2.8 syntax): this host doesn't control the
   remote UPS and must not set FSD on it.
-- Fix the related gaps from Part 2: key `MONITOR` lines by (name, host)
-  everywhere, accept `primary`/`secondary`, and let `put_upsmon_config()`
-  accept remote UPSes from the registry.
+- Fix the related gaps from Part 2: match `MONITOR` lines by their
+  normalized UPS id (name, host **and** port) everywhere: duplicate checks,
+  edits and deletes. `ups@nas` and `ups@nas:3494` can be two different
+  servers, and changing one line must never touch the other. Also accept
+  `primary`/`secondary`, and let `put_upsmon_config()` accept remote UPSes
+  from the registry.
 - Check `MINSUPPLIES` against the sum of power values and warn in the UI when
   it can never be reached (upsmon refuses to start) or is 0 (upsmon never
   shuts down).
@@ -310,8 +321,12 @@ Alternatives considered:
   hooks.
 - New rule, implemented the same way in Python (`services/hooks.py`) and in
   bash:
-  1. Take `$UPSNAME`; drop `:3493`; if the host is `localhost`, `127.0.0.1`
-     or `::1`, drop `@host` too. That gives the UPS id from 3.1.
+  1. Normalize `$UPSNAME` to the UPS id with the 3.1 rules: split it into
+     name, host and port (default 3493). If the host is loopback and the port
+     is the local `upsd`'s port, the id is the bare name. Otherwise the id
+     keeps the host (lower-cased, loopback written as `localhost`) and the
+     port unless it is 3493. The bash version reads the local port from
+     `upsd.conf`'s `LISTEN` line, defaulting to 3493.
   2. File name: the id with every character outside `[A-Za-z0-9._@-]`
      replaced by `_`, then `_<EVENT>.sh`. Local hooks keep their current names,
      so nothing has to migrate.
@@ -422,8 +437,10 @@ document:
 - **Unit tests** (`src/backend/tests/`):
   - UPS id parsing and formatting, including IPv6 and default-port
     normalization.
-  - `MONITOR` parsing with `primary/secondary/master/slave`, and keying by
-    (name, host).
+  - `MONITOR` parsing with `primary/secondary/master/slave`, and matching by
+    UPS id: `ups@nas` and `ups@nas:3494` stay separate.
+  - Loopback normalization: `ups@localhost:<local port>` → `ups`;
+    `ups@127.0.0.1:3494` → `ups@localhost:3494`.
   - The registry service: CRUD, and that deletion cleans up hooks, WOL and the
     `MONITOR` line.
   - `put_upsmon_config()` accepting remote monitors.
@@ -452,7 +469,7 @@ document:
    6. README: document the `dummy-ups` workaround and the power-value 0 step.
 2. **Phase 1**: identity helpers and `UPS_ID_REGEX` → registry service →
    data reading with concurrency, timeouts and error states (bug 5) → API →
-   `MONITOR` keyed by (name, host) and remote support in
+   `MONITOR` lines matched by UPS id and remote support in
    `put_upsmon_config()` → hooks rule + `notifycmd.sh` rollout (setup.sh, VM,
    Docker) → history and WOL by id → UI → docs (README, AGENTS.md, this file)
    → integration test.
