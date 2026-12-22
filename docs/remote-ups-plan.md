@@ -179,15 +179,31 @@ Rules:
 
 - `host` is a hostname, IPv4 address, or `[IPv6]` address, lower-cased. Port
   3493 is always omitted, so one UPS has exactly one id.
-- A loopback host (`localhost`, `127.0.0.1`, `::1`) means the local server
-  **only on the local `upsd`'s port**, and then the id is the bare name. That
-  port comes from the `LISTEN` line in `upsd.conf` (the Docker entrypoint
-  writes it from `NUT_LISTEN_PORT`) and defaults to 3493.
-- A loopback host on any other port is a different server (a second `upsd`,
-  or an SSH tunnel to a remote one), so it is treated as remote and keeps its
-  host and port: `ups@localhost:3494`. Every loopback spelling becomes
-  `localhost`, so `ups@127.0.0.1:3494` and `ups@localhost:3494` get the same
-  id.
+- **Local endpoints** are the loopback address/port pairs the local `upsd`
+  actually listens on, taken from every `LISTEN` line in `upsd.conf`:
+  - `127.0.0.1` and `::1` cover themselves.
+  - `0.0.0.0` covers `127.0.0.1`, `::` covers `::1`, and `LISTEN *` covers
+    both.
+  - A named address (`LISTEN localhost`) covers the addresses it resolves to.
+  - The port defaults to 3493. The Docker entrypoint writes
+    `LISTEN 0.0.0.0 <NUT_LISTEN_PORT>`.
+  - With no `LISTEN` line, `upsd` binds `127.0.0.1` (and `::1` if built with
+    IPv6) on 3493 (`upsd.conf(5)`).
+- A loopback host (`127.0.0.1`, `::1`, `localhost`) is the local server only
+  when its address and port are a local endpoint; then the id is the bare
+  name. `localhost` qualifies only if every address it resolves to is a local
+  endpoint on that port.
+- Any other loopback endpoint is a different server (a second `upsd`, or an
+  SSH tunnel to a remote one), so it is treated as remote and keeps its host
+  **exactly as written**, plus the port: `ups@localhost:3494`,
+  `ups@[::1]:3493`. Loopback spellings are not merged, because `127.0.0.1` and
+  `::1` on the same port can reach different servers when `LISTEN` covers only
+  one of them.
+- **Local read target:** NutWatch reads local UPSes at
+  `<name>@<address>:<port>`, using the first local endpoint (`127.0.0.1`
+  before `::1`), and writes the same target in the local `MONITOR` lines it
+  creates. Today it uses `<name>@localhost` (port 3493) for reads and
+  `MONITOR` lines alike.
 - This is the same form upsmon passes in `$UPSNAME` to `NOTIFYCMD` (as written
   in the `MONITOR` line; observed in the test: `remoteups@localhost`,
   `localups@localhost:3493`), so hooks can derive the id from `$UPSNAME`
@@ -233,7 +249,10 @@ Alternatives considered:
 ### 3.3 Reading data
 
 - Generalize `ups_variables(name)` / `ups_status(name)` in `utils.py` to take
-  a UPS id (or name + host + port). Local stays `<name>@localhost`.
+  a UPS id (or name + host + port). The stored id of a local UPS stays the
+  bare name, but reads go to the local read target from 3.1
+  (`<name>@127.0.0.1:<port>` with the default config), not to
+  `<name>@localhost`, which always means port 3493.
 - **Timeouts and concurrency matter now.** `list_ups()` calls `upsc` once per
   UPS, serially, with a 5 s timeout, and the history collector uses 10 s. A
   remote host that drops packets makes each call wait its full timeout, which
@@ -319,14 +338,14 @@ Alternatives considered:
 - Today `notifycmd.sh` strips everything after `@` (`${UPSNAME%%@*}`) and
   looks for `notify.d/<name>_<EVENT>.sh`. Two servers with a `ups` would share
   hooks.
-- New rule, implemented the same way in Python (`services/hooks.py`) and in
-  bash:
+- New rule, implemented once in Python (the 3.1 helpers, also used by
+  `services/hooks.py`). `notifycmd.sh` gets the id from a small helper,
+  `nutwatch-ups-id "$UPSNAME"`, installed like `nutwatch-wol-dispatch`, so the
+  `LISTEN` parsing isn't duplicated in bash:
   1. Normalize `$UPSNAME` to the UPS id with the 3.1 rules: split it into
-     name, host and port (default 3493). If the host is loopback and the port
-     is the local `upsd`'s port, the id is the bare name. Otherwise the id
-     keeps the host (lower-cased, loopback written as `localhost`) and the
-     port unless it is 3493. The bash version reads the local port from
-     `upsd.conf`'s `LISTEN` line, defaulting to 3493.
+     name, host and port (default 3493). If that address and port are a local
+     endpoint, the id is the bare name. Otherwise the id keeps the host as
+     written (lower-cased) and the port unless it is 3493.
   2. File name: the id with every character outside `[A-Za-z0-9._@-]`
      replaced by `_`, then `_<EVENT>.sh`. Local hooks keep their current names,
      so nothing has to migrate.
@@ -439,8 +458,12 @@ document:
     normalization.
   - `MONITOR` parsing with `primary/secondary/master/slave`, and matching by
     UPS id: `ups@nas` and `ups@nas:3494` stay separate.
-  - Loopback normalization: `ups@localhost:<local port>` → `ups`;
-    `ups@127.0.0.1:3494` → `ups@localhost:3494`.
+  - Local endpoints from `upsd.conf`: no `LISTEN` line, `0.0.0.0`, `::`,
+    `*`, a single loopback address, several `LISTEN` lines, non-default ports.
+  - Loopback ids: `ups@127.0.0.1:<local port>` → `ups`;
+    `ups@127.0.0.1:3494` stays as is; with only `LISTEN 127.0.0.1`,
+    `ups@[::1]:3493` stays remote and distinct from `ups`.
+  - The local read target follows the `LISTEN` port (e.g. 3494).
   - The registry service: CRUD, and that deletion cleans up hooks, WOL and the
     `MONITOR` line.
   - `put_upsmon_config()` accepting remote monitors.
