@@ -249,15 +249,27 @@ Rules:
     recorded line, `nutwatch-ups-id` returns no id, and `notifycmd.sh` runs
     no hook and no WOL dispatch, logging the skipped event to
     `/var/log/nut/notifycmd.log` instead. Dashboard, detail and history still
-    read the local UPS through the local read target, which never goes
-    through `localhost`. The record is removed when the user replaces the line
-    with an explicit address in Notifications.
+    read the local UPS through the local read target. The record is removed
+    once the line is no longer ambiguous: the user replaces it with an
+    explicit address in Notifications, or switches the `LISTEN` to a numeric
+    address that settles which server the line reaches.
   - A port that only a named `LISTEN` line provides has no confirmed local
     address to rewrite to, so its lines are left unchanged and flagged too,
     with a suggestion to switch that `LISTEN` to a numeric address
     (`127.0.0.1` or `0.0.0.0`). These lines keep their local id and their
     hooks, because nothing else answers there for the migration check to
     find.
+  - An **explicit loopback line** (`ups@127.0.0.1`, `ups@[::1]`) on such a
+    port is flagged and **recorded as ambiguous**. It may be monitoring the
+    local UPS, if that is the address `upsd` bound, but the configuration
+    can't confirm it. By the rules above it gets the remote id
+    (`ups@127.0.0.1`), so its hook file name would change after the upgrade
+    and the local hook would silently stop running. Today's `notifycmd.sh`
+    strips the host and runs `ups_<EVENT>.sh`. Recording it means its events
+    are logged as skipped instead of disappearing, until the user switches
+    the `LISTEN` to a numeric address or replaces the line. NutWatch doesn't
+    probe listeners to resolve it, and there is no fallback to the
+    bare-name hook (3.7).
   - Before rewriting, NutWatch backs up `upsmon.conf`; afterwards it restarts
     upsmon. The three install templates write the explicit target for new
     installs.
@@ -567,9 +579,15 @@ document:
   - The local read target follows the `LISTEN` port (e.g. 3494).
   - Named `LISTEN localhost 3493` with `localhost` resolving to `::1` and
     `127.0.0.1`: no local endpoint address is derived; `ups@localhost:3493`
-    → `ups`; `ups@127.0.0.1:3493` stays remote; reads use
-    `ups@localhost:3493`; the migration leaves the line unchanged and flags
-    it.
+    → `ups`; reads use `ups@localhost:3493`; the migration leaves the line
+    unchanged and flags it.
+  - Same named `LISTEN`, existing `MONITOR ups@127.0.0.1` line: its id is
+    `ups@127.0.0.1` (no local address is derived), and the migration flags it
+    and records it as ambiguous. Its events run no hook (neither
+    `ups@127.0.0.1_<EVENT>.sh` nor `ups_<EVENT>.sh`) and no WOL dispatch, and
+    are logged as skipped. After switching to `LISTEN 127.0.0.1 3493`, the
+    record is removed and the line maps to `ups` again. This differs from a
+    `ups@127.0.0.1:3494` line, which is plainly remote and never flagged.
   - The registry service: CRUD, and that deletion cleans up hooks, WOL and the
     `MONITOR` line.
   - `put_upsmon_config()` accepting remote monitors.
