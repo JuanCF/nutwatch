@@ -132,7 +132,7 @@ of Phase 1, so they should be fixed first, each in its own PR.
 | # | Where | Problem | Evidence | Fix direction |
 |---|-------|---------|----------|---------------|
 | 1 | `src/backend/services/ups.py:113-114` | `add_ups()` always writes power value `1` and copies the role of the first `MONITOR` line. For a UPS that doesn't power this host, that blocks the local shutdown. | Shutdown table, first row | Accept an optional `power` (and `role`) in `POST /api/ups`; default to `0` when the UPS is a repeater (`driver == "dummy-ups"` and `port` contains `@`). Show the field in `UpsModal` with an explanation. |
-| 2 | `src/backend/routes/ups.py:33-34` | `POST /api/ups` restarts the driver and `upsd` but not upsmon, though `add_ups()` just added a `MONITOR` line. AGENTS.md says these routes call `restart_all()`. | upsmon had no session on the new UPS until `restart-all` | Restart upsmon too (`restart_all()`), or update AGENTS.md if the UI prompt is meant to be the only restart path. |
+| 2 | `src/backend/routes/ups.py:33-34` | `POST /api/ups` restarts the driver and `upsd` but not upsmon, though `add_ups()` just added a `MONITOR` line. AGENTS.md says these routes call `restart_all()`. | upsmon had no session on the new UPS until `restart-all` | Call `restart_all()` so upsmon restarts too, as AGENTS.md already describes. Without it, any direct API client leaves the new UPS unmonitored; the UI's restart prompt only covers users who click it. |
 | 3 | `src/frontend/src/components/Notifications.tsx:154` | `parseInt(...) \|\| 1` turns `MINSUPPLIES 0` into `1`; it can't be set to 0 from the UI. The API accepts 0. | Same expression in the served bundle: `minsupplies:parseInt(String(g.minsupplies),10)\|\|1` | Use `Number.isNaN(v) ? 1 : v`. |
 | 4 | `src/backend/parsers/monitor.py:7` | `MONITOR_RE` only accepts `master\|slave`. A line written with NUT 2.8's `primary`/`secondary` isn't parsed, doesn't show in Notifications, and is **silently deleted** when Notifications is saved. | A `MONITOR ghost@otherhost 0 monuser monpass primary` line: 1 before the save, 0 after | Accept `primary\|secondary\|master\|slave`, keep the keyword as written, and offer the new names in the UI (`ROLES`). |
 | 5 | `src/backend/services/ups.py:56`, `src/backend/utils.py:94` | When data is stale (remote down), detail returns "is the driver running?", which is misleading; `upsc`'s `Error: Data stale` is discarded. | Detail body during the outage | Return `upsc`'s stderr and distinguish stale / unreachable / unknown UPS. Part of Phase 1's error states. |
@@ -243,6 +243,13 @@ Rules:
     on that port, the line is left as it is and flagged in Notifications.
     That listener can't be the local `upsd`, and rewriting could move upsmon
     away from the server it reaches today.
+  - The check is **best-effort**: it only sees listeners that answer. A
+    tunnel on `[::1]:3493` that happens to be down during the upgrade isn't
+    detected, so its line is rewritten to the local endpoint. That falls
+    under the unsupported setup above (another server reached through
+    `localhost` on a local port). The check doesn't flag every loopback
+    address it can't confirm, because `0.0.0.0` doesn't cover `::1`, so that
+    rule would flag every default Docker install.
   - A flagged line is **ambiguous**: its events may come from that other
     server, yet by the `localhost` rule it would get the local UPS's id.
     NutWatch records it in `/var/lib/nutwatch/ambiguous-monitors`. For a
@@ -617,7 +624,7 @@ document:
 
 1. **Phase 0** (small, independent PRs):
    1. Bug 1: power value for new UPSes, default 0 for repeaters.
-   2. Bug 2: restart upsmon after `POST /api/ups` (or fix AGENTS.md).
+   2. Bug 2: restart upsmon after `POST /api/ups` (`restart_all()`).
    3. Bug 3: `MINSUPPLIES 0` from the UI.
    4. Bug 4: `primary`/`secondary` in `MONITOR` lines.
    5. Viewers reading NUT passwords (Part 2, related findings).
