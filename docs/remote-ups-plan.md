@@ -259,11 +259,16 @@ Rules:
     (`127.0.0.1` or `0.0.0.0`). These lines keep their local id and their
     hooks, because nothing else answers there for the migration check to
     find.
-  - An **explicit loopback line** (`ups@127.0.0.1`, `ups@[::1]`) on such a
-    port is flagged and **recorded as ambiguous**. It may be monitoring the
+  - An **explicit loopback line** (`ups@127.0.0.1`, `ups@[::1]`) is flagged
+    and **recorded as ambiguous** when a named `LISTEN` on its port could
+    have bound its address and no numeric or wildcard `LISTEN` covers that
+    address. This is decided **by address, not by port**: with
+    `LISTEN 127.0.0.1 3493` and `LISTEN localhost 3493`, a `ups@[::1]` line
+    is ambiguous even though a numeric line provides port 3493, because
+    `localhost` may have bound `::1`. It may be monitoring the
     local UPS, if that is the address `upsd` bound, but the configuration
-    can't confirm it. By the rules above it gets the remote id
-    (`ups@127.0.0.1`), so its hook file name would change after the upgrade
+    can't confirm it. By the rules above it gets the remote id (e.g.
+    `ups@[::1]`), so its hook file name would change after the upgrade
     and the local hook would silently stop running. Today's `notifycmd.sh`
     strips the host and runs `ups_<EVENT>.sh`. Recording it means its events
     are logged as skipped instead of disappearing, until the user switches
@@ -588,6 +593,9 @@ document:
     are logged as skipped. After switching to `LISTEN 127.0.0.1 3493`, the
     record is removed and the line maps to `ups` again. This differs from a
     `ups@127.0.0.1:3494` line, which is plainly remote and never flagged.
+  - Mixed listeners, `LISTEN 127.0.0.1 3493` plus `LISTEN localhost 3493`:
+    `ups@127.0.0.1:3493` → `ups`; `ups@[::1]:3493` is flagged and recorded as
+    ambiguous (no hook, no WOL dispatch, logged as skipped).
   - The registry service: CRUD, and that deletion cleans up hooks, WOL and the
     `MONITOR` line.
   - `put_upsmon_config()` accepting remote monitors.
