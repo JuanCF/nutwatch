@@ -177,8 +177,16 @@ Every UPS gets a canonical **UPS id** in NUT's own syntax:
 
 Rules:
 
-- `host` is a hostname, IPv4 address, or `[IPv6]` address, lower-cased. Port
-  3493 is always omitted, so one UPS has exactly one id.
+- `host` is always written in one canonical form:
+  - a hostname, lower-cased;
+  - an IPv4 address in dotted-decimal form;
+  - an IPv6 address in its RFC 5952 compressed form, lower-case, in brackets:
+    `[2001:db8::1]`, never `[2001:0db8:0:0:0:0:0:1]`. That is what Python's
+    `ipaddress.ip_address(addr).compressed` produces.
+
+  Port 3493 is always omitted. `parse_ups_id()` and `format_ups_id()` always
+  produce this form, so equivalent spellings of the same address give one id
+  and one UPS has exactly one id.
 - **Local endpoints** are the loopback address/port pairs the local `upsd`
   actually listens on, taken from every `LISTEN` line in `upsd.conf`:
   - `127.0.0.1` and `::1` cover themselves.
@@ -189,71 +197,61 @@ Rules:
     `LISTEN 0.0.0.0 <NUT_LISTEN_PORT>`.
   - With no `LISTEN` line, `upsd` binds `127.0.0.1` (and `::1` if built with
     IPv6) on 3493 (`upsd.conf(5)`).
+- **A line's identity comes from configuration only**: the `LISTEN` lines
+  above and the host and port written in the line. NutWatch never decides it
+  by probing which listener answers when an event happens, so a line's id
+  can't change while upsmon runs, whether a tunnel comes up or fails
+  mid-session.
 - An explicit loopback address (`127.0.0.1`, `[::1]`) is the local server only
   when that address and port are a local endpoint; then the id is the bare
   name.
+- The name `localhost` on a **local port** (the port of any local endpoint) is
+  the local server; the id is the bare name. This keeps every existing
+  install local: the `MONITOR` templates in `scripts/docker/entrypoint.sh:76`,
+  `vm/nut-vm.sh:577` and `scripts/setup.sh:455` write
+  `<ups>@localhost:<port>`, and `add_ups()` writes `<ups>@localhost`.
 - An **omitted host** (`MONITOR ups 1 ...`, or `$UPSNAME=ups`) means
   `localhost` on port 3493, as in NUT (`upsmon.conf(5)`,
-  `upscli_splitname(3)`), and follows the `localhost` rule below.
-- The name `localhost` is classified by **the address a NUT client actually
-  connects to**:
-  - Resolve `localhost` and try its addresses in resolver order, connecting
-    to the port with a short timeout. The first address that accepts decides:
-    it is the local server if that address is a local endpoint, and remote
-    (kept as written) otherwise.
-  - This mirrors how the NUT client connects. That behavior is consistent
-    with the test (the Docker image's `@localhost` lines worked with only
-    `127.0.0.1` covered), but the NUT docs don't spell out the address order.
-    Confirm it in `upsclient.c` for the installed version before
-    implementing.
-  - In the normal case nothing listens on the loopback addresses `LISTEN`
-    doesn't cover, so the result is simply "local if any address of
-    `localhost` is a local endpoint". This keeps every existing install local:
-    the `MONITOR` templates in `scripts/docker/entrypoint.sh:76`,
-    `vm/nut-vm.sh:577` and `scripts/setup.sh:455` write
-    `<ups>@localhost:<port>`, and `add_ups()` writes `<ups>@localhost`.
-    Requiring *every* address to be covered would make `localhost` remote on
-    a default Docker install (`LISTEN 0.0.0.0` covers only `127.0.0.1`, while
-    `localhost` usually also resolves to `::1`).
-  - If no address accepts right now (local `upsd` stopped), the "any address
-    is a local endpoint" result is used for display only; it never triggers
-    the migration below.
+  `upscli_splitname(3)`), and follows the `localhost` rule.
 - Any other loopback endpoint is a different server (a second `upsd`, or an
   SSH tunnel to a remote one), so it is treated as remote and keeps its host
-  **exactly as written**, plus the port: `ups@localhost:3494`,
-  `ups@[::1]:3493`. Loopback spellings are not merged, because `127.0.0.1` and
-  `::1` on the same port can reach different servers when `LISTEN` covers only
-  one of them.
+  **exactly as written**, plus the port: `ups@localhost:3494`, or
+  `ups@[::1]:3493` when `LISTEN` covers only `127.0.0.1`. Loopback spellings
+  are not merged, because `127.0.0.1` and `::1` on the same port can reach
+  different servers.
+- **Not supported:** reaching another server through `localhost` on a local
+  port, e.g. a tunnel on `[::1]:3493` while `upsd` listens only on
+  `127.0.0.1:3493`. NutWatch treats every `localhost` line on a local port as
+  local. Such a server must use a port the local `upsd` doesn't listen on, or
+  be added with its explicit address. Deciding by connection instead (an
+  earlier draft of this plan) made the id depend on whichever listener
+  answered at event time: a tunnel coming up or failing would switch a line
+  between local and remote mid-session and run the wrong UPS's hooks and WOL
+  mappings.
 - **Existing `@localhost` and host-less lines:** in Phase 1, NutWatch rewrites
   a `MONITOR` line that uses `localhost` or omits the host, on a local port,
-  to the explicit local read target below (`ups@localhost:3493` and
-  `ups` → `ups@127.0.0.1:3493` with the default config). It rewrites a line
-  only when **both** conditions hold:
-  1. The line's **own** classification is local: by the `localhost` rule
-     above, the first address of `localhost` that accepts a connection on the
-     line's port is a local endpoint.
-  2. The local `upsd`'s `LIST CLIENT` for that UPS (what `upsc -c` shows)
-     includes a loopback session from upsmon.
-
-  The second check alone can't identify a `MONITOR` line: `LIST CLIENT` only
-  reports the UPS name and the client IP, so a session from a
-  `ups@127.0.0.1` line would also "confirm" a `ups@localhost` line that
-  reaches a tunnel on `::1`. Such a line would then be rewritten to the local
-  UPS of the same name, and upsmon's shutdown decisions would use the wrong
-  UPS. Duplicate detection doesn't catch it, because `ups@localhost` (remote)
-  and `ups` (local) are different ids.
-
-  A line whose classification is remote, or for which no address accepts a
-  connection, keeps its destination. So does a line that fails the
-  `LIST CLIENT` check (upsmon not running, or its session is elsewhere). These
-  lines are left as they are and flagged in Notifications so the user can
-  pick an explicit address. Condition 1 relies on the connect-order
-  assumption above, which still has to be confirmed in `upsclient.c`.
-
-  Before rewriting, NutWatch backs up `upsmon.conf`; afterwards it restarts
-  upsmon. The three install templates write the explicit target for new
-  installs. Until a line is migrated, the `localhost` rule above keeps
-  classifying it, so its hooks, history and WOL mappings keep working.
+  to the explicit local read target below (`ups@localhost:3493` and `ups` →
+  `ups@127.0.0.1:3493` with the default config), once, when it upgrades.
+  - One check runs at migration time only: if something answers on a
+    loopback address that `localhost` resolves to but `LISTEN` doesn't cover,
+    on that port, the line is left as it is and flagged in Notifications.
+    That listener can't be the local `upsd`, and rewriting could move upsmon
+    away from the server it reaches today.
+  - A flagged line is **ambiguous**: its events may come from that other
+    server, yet by the `localhost` rule it would get the local UPS's id.
+    NutWatch records it in `/var/lib/nutwatch/ambiguous-monitors`. For a
+    recorded line, `nutwatch-ups-id` returns no id, and `notifycmd.sh` runs
+    no hook and no WOL dispatch, logging the skipped event to
+    `/var/log/nut/notifycmd.log` instead. Dashboard, detail and history still
+    read the local UPS through the local read target, which never goes
+    through `localhost`. The record is removed when the user replaces the line
+    with an explicit address in Notifications.
+  - Before rewriting, NutWatch backs up `upsmon.conf`; afterwards it restarts
+    upsmon. The three install templates write the explicit target for new
+    installs.
+  - Both forms map to the same bare-name id, so the migration doesn't change
+    any id: hooks, history and WOL mappings keep working before and after
+    it.
 - **Local read target:** NutWatch reads local UPSes at
   `<name>@<address>:<port>`, using the first local endpoint (`127.0.0.1`
   before `::1`), and writes the same target in the local `MONITOR` lines it
@@ -384,9 +382,21 @@ Alternatives considered:
   servers, and changing one line must never touch the other. Also accept
   `primary`/`secondary`, and let `put_upsmon_config()` accept remote UPSes
   from the registry.
-- Check `MINSUPPLIES` against the sum of power values and warn in the UI when
-  it can never be reached (upsmon refuses to start) or is 0 (upsmon never
-  shuts down).
+- **`MINSUPPLIES` must match what powers this host.** upsmon starts the
+  shutdown sequence when the power value of the healthy UPSes drops below
+  `MINSUPPLIES` (`upsmon(8)`):
+  - **No monitored UPS powers this host** (every power value is 0, e.g. a host
+    that only monitors remote UPSes): `MINSUPPLIES` must be `0`. NutWatch sets
+    it when it adds the first such `MONITOR` line, after telling the user, and
+    refuses to save `upsmon.conf` with a power-value sum of 0 and
+    `MINSUPPLIES` above 0. `upsmon.conf(5)` says `MINSUPPLIES` "may be '0' if
+    this system is only monitoring other NUT servers".
+  - **At least one monitored UPS powers this host**: `MINSUPPLIES` must be at
+    least 1 and no more than the sum of the power values. With `0`, upsmon
+    never shuts this host down; Part 1's shutdown table shows it. NutWatch
+    refuses to save a sum below `MINSUPPLIES`.
+  - Setting `0` from the UI depends on bug 3 (Part 2), which turns `0` into
+    `1`.
 
 ### 3.7 Hooks and `notifycmd.sh`
 
@@ -397,10 +407,13 @@ Alternatives considered:
   `services/hooks.py`). `notifycmd.sh` gets the id from a small helper,
   `nutwatch-ups-id "$UPSNAME"`, installed like `nutwatch-wol-dispatch`, so the
   `LISTEN` parsing isn't duplicated in bash:
-  1. Normalize `$UPSNAME` to the UPS id with the 3.1 rules: split it into
-     name, host and port (default 3493). If that address and port are a local
-     endpoint, the id is the bare name. Otherwise the id keeps the host as
-     written (lower-cased) and the port unless it is 3493.
+  1. Normalize `$UPSNAME` to the UPS id with the 3.1 rules, from
+     configuration only (no connection attempts): split it into name, host
+     and port (default 3493). A local endpoint, or `localhost` (or no host)
+     on a local port, gives the bare name. Otherwise the id keeps the host in
+     its canonical form and the port unless it is 3493. A line recorded as
+     ambiguous during migration (3.1) gives no id: no hook and no WOL
+     dispatch run, and the skipped event is logged.
   2. File name: the id with every character outside `[A-Za-z0-9._@-]`
      replaced by `_`, then `_<EVENT>.sh`. Local hooks keep their current
      names, so nothing has to migrate. That includes UPSes whose `MONITOR`
@@ -513,8 +526,9 @@ document:
 ## Part 7 — Testing plan
 
 - **Unit tests** (`src/backend/tests/`):
-  - UPS id parsing and formatting, including IPv6 and default-port
-    normalization.
+  - UPS id parsing and formatting, including default-port normalization and
+    canonical IPv6: `ups@[2001:0db8:0:0:0:0:0:1]` and `ups@[2001:DB8::1]` both
+    give `ups@[2001:db8::1]`.
   - `MONITOR` parsing with `primary/secondary/master/slave`, and matching by
     UPS id: `ups@nas` and `ups@nas:3494` stay separate.
   - Local endpoints from `upsd.conf`: no `LISTEN` line, `0.0.0.0`, `::`,
@@ -522,23 +536,25 @@ document:
   - Loopback ids: `ups@127.0.0.1:<local port>` → `ups`;
     `ups@127.0.0.1:3494` stays as is; with only `LISTEN 127.0.0.1`,
     `ups@[::1]:3493` stays remote and distinct from `ups`.
-  - `localhost`: with `LISTEN 0.0.0.0 3493` and `localhost` resolving to
-    `127.0.0.1` and `::1`, `ups@localhost:3493` → `ups`; with no local
-    endpoint on the port, `ups@localhost:3494` stays remote; with a listener
-    on `::1:3493` that `localhost` reaches first, `ups@localhost:3493` stays
-    remote. An omitted host behaves like `localhost:3493`.
+  - `localhost`: with `LISTEN 0.0.0.0 3493`, `ups@localhost:3493` → `ups`;
+    with no local endpoint on the port, `ups@localhost:3494` stays remote. An
+    omitted host behaves like `localhost:3493`. The id doesn't change when a
+    listener on `[::1]:3493` appears or disappears.
   - Migration of existing `@localhost` and host-less `MONITOR` lines:
-    rewritten only when the line's own classification is local **and** the
-    local `upsd` lists upsmon's session for that UPS. A `ups@localhost` line
-    reaching a tunnel on `::1` is left as is and flagged, even while a
-    `ups@127.0.0.1` line has a session on the local `upsd`. Backup written;
-    remote lines untouched; idempotent on a second run.
+    rewritten to the explicit local target; left as is and flagged when
+    something answers on an uncovered loopback address at that port. A
+    flagged line's events run no hook and no WOL dispatch and are logged as
+    skipped, until it is replaced with an explicit address. Backup written;
+    remote lines untouched; ids unchanged; idempotent on a second run.
+  - `MINSUPPLIES`: set to 0 when the first monitoring-only line is added on a
+    host with no powered UPS; saves with a power-value sum below
+    `MINSUPPLIES` are rejected.
   - The local read target follows the `LISTEN` port (e.g. 3494).
   - The registry service: CRUD, and that deletion cleans up hooks, WOL and the
     `MONITOR` line.
   - `put_upsmon_config()` accepting remote monitors.
-  - The hook file-name rule in Python and bash, giving the same result for the
-    same `$UPSNAME`, and `notifycmd.sh` hash rules.
+  - The hook file-name rule through `nutwatch-ups-id`, giving the same id as
+    the backend for the same `$UPSNAME`, and `notifycmd.sh` hash rules.
 - **Integration test**: turn the harness from the appendix into a script (or
   CI job) that starts both containers and checks the Part 1 results against
   the remote feature instead of the repeater. Key cases:
@@ -562,7 +578,7 @@ document:
    6. README: document the `dummy-ups` workaround and the power-value 0 step.
 2. **Phase 1**: identity helpers and `UPS_ID_REGEX` → registry service →
    data reading with concurrency, timeouts and error states (bug 5) → API →
-   `MONITOR` lines matched by UPS id, confirmed migration of local
+   `MONITOR` lines matched by UPS id, migration of local
    `@localhost` and host-less lines and of the install templates (3.1), and
    remote support in `put_upsmon_config()` → hooks rule + `notifycmd.sh`
    rollout (setup.sh, VM, Docker) → history and WOL by id → UI → docs
