@@ -228,16 +228,32 @@ Rules:
   a `MONITOR` line that uses `localhost` or omits the host, on a local port,
   to the explicit local read target below (`ups@localhost:3493` and
   `ups` → `ups@127.0.0.1:3493` with the default config). It rewrites a line
-  only once it is **confirmed** to reach the local `upsd`: the local `upsd`'s
-  `LIST CLIENT` for that UPS (what `upsc -c` shows) must include a loopback
-  session from upsmon. A line that reaches anything else, such as a tunnel on
-  `::1`, keeps its destination. Unconfirmed lines (upsmon not running, or the
-  session is elsewhere) are left as they are and flagged in Notifications so
-  the user can pick an explicit address. Before rewriting, NutWatch backs up
-  `upsmon.conf`; afterwards it restarts upsmon. The three install templates
-  write the explicit target for new installs. Until a line is migrated, the
-  `localhost` rule above keeps classifying it, so its hooks, history and WOL
-  mappings keep working.
+  only when **both** conditions hold:
+  1. The line's **own** classification is local: by the `localhost` rule
+     above, the first address of `localhost` that accepts a connection on the
+     line's port is a local endpoint.
+  2. The local `upsd`'s `LIST CLIENT` for that UPS (what `upsc -c` shows)
+     includes a loopback session from upsmon.
+
+  The second check alone can't identify a `MONITOR` line: `LIST CLIENT` only
+  reports the UPS name and the client IP, so a session from a
+  `ups@127.0.0.1` line would also "confirm" a `ups@localhost` line that
+  reaches a tunnel on `::1`. Such a line would then be rewritten to the local
+  UPS of the same name, and upsmon's shutdown decisions would use the wrong
+  UPS. Duplicate detection doesn't catch it, because `ups@localhost` (remote)
+  and `ups` (local) are different ids.
+
+  A line whose classification is remote, or for which no address accepts a
+  connection, keeps its destination. So does a line that fails the
+  `LIST CLIENT` check (upsmon not running, or its session is elsewhere). These
+  lines are left as they are and flagged in Notifications so the user can
+  pick an explicit address. Condition 1 relies on the connect-order
+  assumption above, which still has to be confirmed in `upsclient.c`.
+
+  Before rewriting, NutWatch backs up `upsmon.conf`; afterwards it restarts
+  upsmon. The three install templates write the explicit target for new
+  installs. Until a line is migrated, the `localhost` rule above keeps
+  classifying it, so its hooks, history and WOL mappings keep working.
 - **Local read target:** NutWatch reads local UPSes at
   `<name>@<address>:<port>`, using the first local endpoint (`127.0.0.1`
   before `::1`), and writes the same target in the local `MONITOR` lines it
@@ -512,9 +528,11 @@ document:
     on `::1:3493` that `localhost` reaches first, `ups@localhost:3493` stays
     remote. An omitted host behaves like `localhost:3493`.
   - Migration of existing `@localhost` and host-less `MONITOR` lines:
-    rewritten only when the local `upsd` lists upsmon's session for that UPS;
-    a line reaching a tunnel on `::1` is left as is and flagged; backup
-    written; remote lines untouched; idempotent on a second run.
+    rewritten only when the line's own classification is local **and** the
+    local `upsd` lists upsmon's session for that UPS. A `ups@localhost` line
+    reaching a tunnel on `::1` is left as is and flagged, even while a
+    `ups@127.0.0.1` line has a session on the local `upsd`. Backup written;
+    remote lines untouched; idempotent on a second run.
   - The local read target follows the `LISTEN` port (e.g. 3494).
   - The registry service: CRUD, and that deletion cleans up hooks, WOL and the
     `MONITOR` line.
